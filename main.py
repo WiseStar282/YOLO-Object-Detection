@@ -3,341 +3,314 @@ import streamlit as st
 import cv2
 import av
 import time
-import threading
-
-from collections import Counter
+from collections import deque
 from ultralytics import YOLO
 from streamlit_webrtc import webrtc_streamer, WebRtcMode
 
-# ==========================================
+
+# =========================================================
 # PAGE CONFIGURATION
-# ==========================================
+# =========================================================
 
 st.set_page_config(
-    page_title="AI Object Detection",
+    page_title="YOLO Object Detection",
     page_icon="🎯",
     layout="wide"
 )
 
-# ==========================================
-# CUSTOM CSS
-# ==========================================
-
+# Mobile-friendly CSS
 st.markdown("""
 <style>
-    .main-title {
-        font-size: 32px;
-        font-weight: 700;
-        text-align: center;
-        margin-bottom: 5px;
+    .block-container {
+        padding-top: 1.5rem;
+        padding-bottom: 1rem;
     }
 
-    .sub-title {
-        text-align: center;
-        color: gray;
-        margin-bottom: 25px;
+    h1 {
+        font-size: 1.8rem !important;
     }
 
-    .info-card {
-        padding: 15px;
-        border-radius: 10px;
-        background-color: rgba(128,128,128,0.08);
-        text-align: center;
+    @media (max-width: 600px) {
+        .block-container {
+            padding: 1rem 0.7rem;
+        }
+
+        h1 {
+            font-size: 1.4rem !important;
+        }
     }
 </style>
 """, unsafe_allow_html=True)
 
-# ==========================================
-# HEADER
-# ==========================================
 
-st.markdown(
-    '<div class="main-title">🎯 AI Object Detection</div>',
-    unsafe_allow_html=True
-)
-
-st.markdown(
-    '<div class="sub-title">'
-    'Real-Time Computer Vision using YOLO11n & COCO Dataset'
-    '</div>',
-    unsafe_allow_html=True
-)
-
-st.divider()
-
-# ==========================================
+# =========================================================
 # LOAD YOLO MODEL
-# ==========================================
+# =========================================================
 
 @st.cache_resource
 def load_model():
     return YOLO("yolo11n.pt")
 
-with st.spinner("Loading YOLO11n model..."):
-    model = load_model()
 
-inference_lock = threading.Lock()
+model = load_model()
 
-# ==========================================
+
+# =========================================================
 # SIDEBAR SETTINGS
-# ==========================================
+# =========================================================
 
 st.sidebar.title("⚙️ Detection Settings")
 
-st.sidebar.subheader("Camera")
-
-camera_mode = st.sidebar.selectbox(
-    "Select Camera",
-    [
-        "Rear Camera (Back)",
-        "Front Camera (Selfie)"
-    ]
+camera_option = st.sidebar.selectbox(
+    "Camera",
+    ["Rear Camera", "Front Camera"]
 )
 
 facing_mode = (
     "environment"
-    if camera_mode == "Rear Camera (Back)"
+    if camera_option == "Rear Camera"
     else "user"
 )
-
-st.sidebar.caption(
-    "If the camera does not change, press STOP "
-    "before selecting another camera and press START again."
-)
-
-st.sidebar.divider()
-
-st.sidebar.subheader("Detection Parameters")
 
 confidence = st.sidebar.slider(
     "Confidence Threshold",
     min_value=0.10,
     max_value=0.95,
     value=0.45,
-    step=0.05,
-    help="Minimum confidence required to display a detection."
+    step=0.05
 )
 
 image_size = st.sidebar.selectbox(
-    "Inference Image Size",
+    "Image Size",
     [320, 416, 640],
     index=1
 )
 
 st.sidebar.divider()
 
-st.sidebar.markdown("### 🤖 Model Information")
-st.sidebar.write("**Model:** YOLO11n")
-st.sidebar.write("**Dataset:** COCO")
-st.sidebar.write("**Classes:** 80")
-st.sidebar.write("**Task:** Object Detection")
+st.sidebar.markdown("### About")
+st.sidebar.write(
+    "Object detection menggunakan YOLO11n "
+    "dengan pretrained COCO dataset."
+)
 
-# ==========================================
+st.sidebar.write("**Supported classes:** 80 objects")
+
+with st.sidebar.expander("View COCO Classes"):
+    class_names = list(model.names.values())
+    st.write(", ".join(class_names))
+
+
+# =========================================================
+# COMPACT STATISTICS OVERLAY
+# =========================================================
+
+def draw_compact_stats(frame, object_count, class_count, fps):
+
+    height, width = frame.shape[:2]
+
+    # Font menyesuaikan ukuran frame
+    font_scale = max(0.35, min(0.48, width / 1000))
+    thickness = 1
+
+    text = (
+        f"OBJ: {object_count}  |  "
+        f"CLS: {class_count}  |  "
+        f"FPS: {fps:.0f}"
+    )
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+
+    (text_width, text_height), baseline = cv2.getTextSize(
+        text,
+        font,
+        font_scale,
+        thickness
+    )
+
+    padding_x = 9
+    padding_y = 6
+
+    box_width = text_width + padding_x * 2
+    box_height = text_height + baseline + padding_y * 2
+
+    # Posisi panel di sudut kiri atas
+    x = 10
+    y = 10
+
+    # Pastikan panel tidak keluar dari frame
+    box_width = min(box_width, width - 20)
+    box_height = min(box_height, height - 20)
+
+    # Background transparan
+    overlay = frame.copy()
+
+    cv2.rectangle(
+        overlay,
+        (x, y),
+        (x + box_width, y + box_height),
+        (20, 20, 20),
+        -1
+    )
+
+    # Transparansi panel
+    cv2.addWeighted(
+        overlay,
+        0.65,
+        frame,
+        0.35,
+        0,
+        frame
+    )
+
+    # Statistik
+    cv2.putText(
+        frame,
+        text,
+        (x + padding_x, y + padding_y + text_height),
+        font,
+        font_scale,
+        (255, 255, 255),
+        thickness,
+        cv2.LINE_AA
+    )
+
+    return frame
+
+
+# =========================================================
 # VIDEO PROCESSING
-# ==========================================
+# =========================================================
 
 def video_frame_callback(frame):
 
-    start_time = time.time()
-
     img = frame.to_ndarray(format="bgr24")
 
-    # YOLO inference
-    with inference_lock:
-        results = model.predict(
-            source=img,
-            conf=confidence,
-            imgsz=image_size,
-            device="cpu",
-            verbose=False
-        )
+    # FPS calculation
+    start_time = time.perf_counter()
+
+    results = model.predict(
+        source=img,
+        conf=confidence,
+        imgsz=image_size,
+        device="cpu",
+        verbose=False
+    )
 
     result = results[0]
 
     # Draw bounding boxes, labels, and confidence
-    annotated = result.plot(
+    annotated_frame = result.plot(
         conf=True,
         labels=True,
         boxes=True
     )
 
-    # Object statistics
+    # Count detected objects and classes
+    object_count = 0
+    class_count = 0
+
     if result.boxes is not None and len(result.boxes) > 0:
 
-        class_ids = result.boxes.cls.cpu().tolist()
+        object_count = len(result.boxes)
 
-        class_names = [
-            model.names[int(cls)]
-            for cls in class_ids
-        ]
+        detected_classes = set(
+            int(cls)
+            for cls in result.boxes.cls.tolist()
+        )
 
-        object_counts = Counter(class_names)
+        class_count = len(detected_classes)
 
-        total_objects = len(class_names)
-        total_classes = len(object_counts)
+    # Calculate FPS
+    elapsed = time.perf_counter() - start_time
 
-    else:
-        object_counts = Counter()
-        total_objects = 0
-        total_classes = 0
+    if not hasattr(video_frame_callback, "fps_history"):
+        video_frame_callback.fps_history = deque(maxlen=10)
 
-    # FPS calculation
-    elapsed = time.time() - start_time
+    if elapsed > 0:
+        video_frame_callback.fps_history.append(1 / elapsed)
 
-    fps = 1 / elapsed if elapsed > 0 else 0
-
-    # ======================================
-    # DRAW INFORMATION PANEL
-    # ======================================
-
-    panel_height = 105
-
-    cv2.rectangle(
-        annotated,
-        (10, 10),
-        (290, panel_height),
-        (30, 30, 30),
-        -1
+    fps = (
+        sum(video_frame_callback.fps_history)
+        / len(video_frame_callback.fps_history)
     )
 
-    cv2.putText(
-        annotated,
-        f"Objects: {total_objects}",
-        (20, 38),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
-        (0, 255, 0),
-        2
-    )
-
-    cv2.putText(
-        annotated,
-        f"Classes: {total_classes}",
-        (20, 65),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
-        (255, 255, 255),
-        2
-    )
-
-    cv2.putText(
-        annotated,
-        f"FPS: {fps:.1f}",
-        (20, 92),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.65,
-        (0, 255, 255),
-        2
+    # Draw compact statistics
+    annotated_frame = draw_compact_stats(
+        annotated_frame,
+        object_count,
+        class_count,
+        fps
     )
 
     return av.VideoFrame.from_ndarray(
-        annotated,
+        annotated_frame,
         format="bgr24"
     )
 
-# ==========================================
-# MAIN INTERFACE
-# ==========================================
 
-left_col, right_col = st.columns(
-    [3, 1],
-    gap="large"
+# =========================================================
+# MAIN INTERFACE
+# =========================================================
+
+st.title("🎯 Real-Time Object Detection")
+
+st.write(
+    "Arahkan kamera ke berbagai objek dan lihat bagaimana "
+    "AI mengenali objek secara langsung."
 )
 
-with left_col:
+st.info(
+    "💡 Tips: Pastikan pencahayaan cukup dan objek terlihat jelas "
+    "agar hasil deteksi lebih optimal."
+)
 
-    st.subheader("📷 Live Camera Detection")
-
-    ctx = webrtc_streamer(
-        key="yolo-object-detection",
-        mode=WebRtcMode.SENDRECV,
-
-        video_frame_callback=video_frame_callback,
-
-        media_stream_constraints={
-            "video": {
-                "facingMode": {
-                    "ideal": facing_mode
-                },
-                "width": {
-                    "ideal": 640
-                },
-                "height": {
-                    "ideal": 480
-                }
+# WebRTC camera
+webrtc_ctx = webrtc_streamer(
+    key="yolo-object-detection",
+    mode=WebRtcMode.SENDRECV,
+    video_frame_callback=video_frame_callback,
+    media_stream_constraints={
+        "video": {
+            "facingMode": {
+                "ideal": facing_mode
             },
-            "audio": False
+            "width": {"ideal": 640},
+            "height": {"ideal": 480}
         },
+        "audio": False
+    },
+    rtc_configuration={
+        "iceServers": [
+            {
+                "urls": [
+                    "stun:stun.l.google.com:19302"
+                ]
+            }
+        ]
+    },
+    async_processing=True
+)
 
-        async_processing=True,
-
-        rtc_configuration={
-            "iceServers": [
-                {
-                    "urls": [
-                        "stun:stun.l.google.com:19302"
-                    ]
-                }
-            ]
-        }
-    )
-
-    st.caption(
-        "Press START to activate your camera. "
-        "Allow camera permissions when requested."
-    )
-
-with right_col:
-
-    st.subheader("🤖 AI Model")
-
-    st.metric(
-        label="Model",
-        value="YOLO11n"
-    )
-
-    st.metric(
-        label="Dataset",
-        value="COCO"
-    )
-
-    st.metric(
-        label="Object Classes",
-        value="80"
-    )
-
-    st.divider()
-
-    st.markdown("**Detection Features**")
-
-    st.write("✅ Real-time detection")
-    st.write("✅ Bounding boxes")
-    st.write("✅ Confidence scores")
-    st.write("✅ Object counting")
-    st.write("✅ Multiple object classes")
-
-# ==========================================
-# FOOTER
-# ==========================================
+st.caption(
+    "Gunakan tombol START untuk memulai kamera. "
+    "Untuk mengganti kamera depan/belakang, STOP terlebih dahulu."
+)
 
 st.divider()
 
-st.markdown(
-    """
-    ### 💡 Try It Yourself!
+st.markdown("### 🔍 How It Works")
 
-    1. Press **START** to activate the camera.
-    2. Allow camera access in your browser.
-    3. Show different objects to the camera.
-    4. Observe the AI detecting objects in real-time.
-    5. Try changing the confidence threshold.
+col1, col2, col3 = st.columns(3)
 
-    **Can you find all 80 object classes?**
+with col1:
+    st.markdown("**1. Capture**")
+    st.write("Kamera menangkap gambar secara real-time.")
 
-    ---
-    <div style="text-align:center; color:gray;">
-        Computer Vision Demonstration | YOLO11n + Streamlit
-    </div>
-    """,
-    unsafe_allow_html=True
-)
+with col2:
+    st.markdown("**2. Detection**")
+    st.write("YOLO memproses gambar dan mengenali objek.")
+
+with col3:
+    st.markdown("**3. Recognition**")
+    st.write("AI menampilkan bounding box, label, dan confidence.")
